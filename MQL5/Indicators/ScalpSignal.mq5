@@ -4,8 +4,8 @@
 //|  untuk signal terakhir. Signal hanya pada bar tertutup.          |
 //+------------------------------------------------------------------+
 #property copyright   "Project Indicator Buy or Sell"
-#property version     "1.00"
-#property description "Signal BUY/SELL scalping: EMA cross + EMA trend + RSI, SL/TP ikut ATR."
+#property version     "1.10"
+#property description "Signal BUY/SELL: pullback ke EMA21 dalam trend EMA200 (atau EMA cross), sesi London/NY, SL/TP ikut ATR."
 #property description "Signal dikira pada bar yang sudah tutup, jadi anak panah tidak repaint."
 
 #property indicator_chart_window
@@ -40,21 +40,28 @@
 #include <ScalpSignal/SignalCore.mqh>
 
 input group "=== Signal ==="
+input ENUM_ENTRY_MODE InpEntryMode = ENTRY_PULLBACK; // Jenis entry
 input int    InpFastEMA      = 9;     // EMA cepat
 input int    InpSlowEMA      = 21;    // EMA perlahan
 input int    InpTrendEMA     = 200;   // EMA trend (penapis arah)
 input int    InpRSIPeriod    = 14;    // Tempoh RSI
-input double InpRSIBuyMin    = 50.0;  // RSI min untuk BUY
-input double InpRSIBuyMax    = 70.0;  // RSI max untuk BUY
-input double InpRSISellMin   = 30.0;  // RSI min untuk SELL
-input double InpRSISellMax   = 50.0;  // RSI max untuk SELL
+input double InpRSIBuyMin    = 50.0;  // RSI min untuk BUY (mod cross)
+input double InpRSIBuyMax    = 70.0;  // RSI max untuk BUY (mod cross)
+input double InpRSISellMin   = 30.0;  // RSI min untuk SELL (mod cross)
+input double InpRSISellMax   = 50.0;  // RSI max untuk SELL (mod cross)
 input int    InpATRPeriod    = 14;    // Tempoh ATR
 input double InpMinATRPoints = 0.0;   // ATR minimum (points), 0 = tiada penapis
 
+input group "=== Sesi ==="
+input bool   InpUseSession   = true;  // Signal dalam sesi London/NY sahaja
+input int    InpSessionStartUTC = 7;  // Sesi mula (jam UTC)
+input int    InpSessionEndUTC   = 17; // Sesi tamat (jam UTC)
+input int    InpServerGMTOffset = 99; // Offset jam server dari UTC (99 = auto)
+
 input group "=== SL / TP ==="
-input double InpSLATRMult    = 1.5;   // SL = ATR x nilai ini
-input double InpTP1R         = 1.0;   // TP1 (dalam R)
-input double InpTP2R         = 2.0;   // TP2 (dalam R)
+input double InpSLATRMult    = 2.0;   // SL = ATR x nilai ini
+input double InpTP1R         = 1.0;   // TP1 (R): trailing SL mula
+input double InpTP2R         = 3.0;   // TP2 (R): sasaran akhir
 input bool   InpDrawLevels   = true;  // Lukis Entry/SL/TP untuk signal terakhir
 
 input group "=== Alert ==="
@@ -67,6 +74,7 @@ int    hFast=INVALID_HANDLE,hSlow=INVALID_HANDLE,hTrend=INVALID_HANDLE,hRsi=INVA
 SignalParams P;
 datetime g_lastAlertBar=0;
 int      g_minBars=0;
+int      g_gmtOffset=0;
 
 #define OBJ_PFX "SSIG_"
 
@@ -88,6 +96,7 @@ int OnInit()
    PlotIndexSetDouble(0,PLOT_EMPTY_VALUE,EMPTY_VALUE);
    PlotIndexSetDouble(1,PLOT_EMPTY_VALUE,EMPTY_VALUE);
 
+   P.entryMode=InpEntryMode;
    P.fastPeriod=InpFastEMA;
    P.slowPeriod=InpSlowEMA;
    P.trendPeriod=InpTrendEMA;
@@ -98,11 +107,22 @@ int OnInit()
    P.rsiSellMax=InpRSISellMax;
    P.atrPeriod=InpATRPeriod;
    P.minAtrPoints=InpMinATRPoints;
+   P.useSession=InpUseSession;
+   P.sessionStartUTC=InpSessionStartUTC;
+   P.sessionEndUTC=InpSessionEndUTC;
    P.slAtrMult=InpSLATRMult;
    P.tp1R=InpTP1R;
    P.tp2R=InpTP2R;
+   P.useOppositeExit=true;
+   P.useMomentumExit=false;
+   P.useRsiExit=false;
    P.rsiExitBuy=75.0;
    P.rsiExitSell=25.0;
+   P.beTriggerR=0.0;
+   P.beBufferPoints=0.0;
+   P.trailAtr=1.5;
+   P.trailStartR=InpTP1R;
+   g_gmtOffset=ResolveGmtOffset(InpServerGMTOffset);
 
    if(InpFastEMA>=InpSlowEMA)
      {
@@ -130,8 +150,9 @@ int OnInit()
    PlotIndexSetInteger(4,PLOT_DRAW_BEGIN,InpTrendEMA);
 
    IndicatorSetString(INDICATOR_SHORTNAME,
-                      StringFormat("ScalpSignal(%d,%d,%d | RSI %d | ATR %d x%.1f)",
-                                   InpFastEMA,InpSlowEMA,InpTrendEMA,InpRSIPeriod,InpATRPeriod,InpSLATRMult));
+                      StringFormat("ScalpSignal(%s %d,%d,%d | ATR %d x%.1f | UTC%+d)",
+                                   InpEntryMode==ENTRY_PULLBACK ? "pullback" : "cross",
+                                   InpFastEMA,InpSlowEMA,InpTrendEMA,InpATRPeriod,InpSLATRMult,g_gmtOffset));
    IndicatorSetInteger(INDICATOR_DIGITS,_Digits);
    return INIT_SUCCEEDED;
   }
@@ -221,7 +242,7 @@ void DrawLastSignalLevels(const int rates_total,const datetime &time[],const dou
       string side=isBuy ? "BUY" : "SELL";
       DrawLevel("ENTRY",t1,t2,entry,clrWhite,STYLE_DOT,side+" entry "+DoubleToString(entry,_Digits));
       DrawLevel("SL",t1,t2,sl,clrRed,STYLE_DASH,"SL "+DoubleToString(sl,_Digits));
-      DrawLevel("TP1",t1,t2,tp1,clrLime,STYLE_DASH,StringFormat("TP1 %.1fR ",InpTP1R)+DoubleToString(tp1,_Digits));
+      DrawLevel("TP1",t1,t2,tp1,clrLime,STYLE_DASH,StringFormat("1R trail %.1fR ",InpTP1R)+DoubleToString(tp1,_Digits));
       DrawLevel("TP2",t1,t2,tp2,clrLime,STYLE_SOLID,StringFormat("TP2 %.1fR ",InpTP2R)+DoubleToString(tp2,_Digits));
       return;
      }
@@ -278,8 +299,9 @@ int OnCalculate(const int rates_total,
       BufSell[i]=EMPTY_VALUE;
       if(i==rates_total-1)
          continue;   // bar semasa belum tutup: tiada signal (elak repaint)
-      int s=DetectSignal(BufFast[i-1],BufSlow[i-1],BufFast[i],BufSlow[i],
-                         close[i],BufTrend[i],BufRsi[i],BufAtr[i],_Point,P,r);
+      int s=DetectSignal(BufFast[i-1],BufSlow[i-1],BufFast[i],BufSlow[i],BufTrend[i],
+                         open[i],high[i],low[i],close[i],BufRsi[i],BufAtr[i],
+                         UtcHour(time[i],g_gmtOffset),_Point,P,r);
       if(s==SIG_BUY)
          BufBuy[i]=low[i];
       else
@@ -304,7 +326,7 @@ int OnCalculate(const int rates_total,
             bool isBuy=(BufBuy[last]!=EMPTY_VALUE);
             double risk=BufAtr[last]*InpSLATRMult;
             double dir=isBuy ? 1.0 : -1.0;
-            Notify(StringFormat("%s %s: %s @ %s | SL %s | TP1 %s | TP2 %s",
+            Notify(StringFormat("%s %s: %s @ %s | SL %s | 1R %s | TP %s",
                                 _Symbol,tf,isBuy ? "BUY" : "SELL",
                                 DoubleToString(close[last],_Digits),
                                 DoubleToString(close[last]-dir*risk,_Digits),

@@ -2,12 +2,12 @@
 //|                                             PositionAdvisor.mq5  |
 //|  Dashboard scalping:                                             |
 //|   1. Bila nak BUY / SELL (signal + Entry, SL, TP, lot ikut risk) |
-//|   2. Position mana patut CLOSE, alih SL ke BE, atau HOLD          |
+//|   2. Position mana patut CLOSE, ALIH SL (trailing), atau HOLD     |
 //|  Default: NASIHAT SAHAJA. Tiada trade automatik kecuali anda     |
-//|  hidupkan InpAutoTrade / InpAutoClose / InpAutoBreakeven.        |
+//|  hidupkan InpAutoTrade / InpAutoClose / InpAutoMoveSL.           |
 //+------------------------------------------------------------------+
 #property copyright   "Project Indicator Buy or Sell"
-#property version     "1.00"
+#property version     "1.10"
 #property description "Dashboard: bila BUY/SELL dan position mana patut CLOSE."
 #property description "Default nasihat sahaja. Uji di akaun DEMO dahulu."
 
@@ -15,44 +15,56 @@
 #include <ScalpSignal/SignalCore.mqh>
 
 input group "=== Signal ==="
-input ENUM_TIMEFRAMES InpTimeframe   = PERIOD_CURRENT; // Timeframe signal
+input ENUM_TIMEFRAMES InpTimeframe   = PERIOD_CURRENT; // Timeframe signal (M15 disyorkan)
+input ENUM_ENTRY_MODE InpEntryMode   = ENTRY_PULLBACK; // Jenis entry
 input int    InpFastEMA        = 9;      // EMA cepat
 input int    InpSlowEMA        = 21;     // EMA perlahan
 input int    InpTrendEMA       = 200;    // EMA trend
 input int    InpRSIPeriod      = 14;     // Tempoh RSI
-input double InpRSIBuyMin      = 50.0;   // RSI min untuk BUY
-input double InpRSIBuyMax      = 70.0;   // RSI max untuk BUY
-input double InpRSISellMin     = 30.0;   // RSI min untuk SELL
-input double InpRSISellMax     = 50.0;   // RSI max untuk SELL
+input double InpRSIBuyMin      = 50.0;   // RSI min untuk BUY (mod cross)
+input double InpRSIBuyMax      = 70.0;   // RSI max untuk BUY (mod cross)
+input double InpRSISellMin     = 30.0;   // RSI min untuk SELL (mod cross)
+input double InpRSISellMax     = 50.0;   // RSI max untuk SELL (mod cross)
 input int    InpATRPeriod      = 14;     // Tempoh ATR
 input double InpMinATRPoints   = 0.0;    // ATR minimum (points), 0 = tiada
 input int    InpSignalValidBars= 3;      // Signal masih valid selama N bar
 input int    InpLookback       = 100;    // Imbas N bar untuk signal terakhir
 
+input group "=== Sesi ==="
+input bool   InpUseSession     = true;   // Signal dalam sesi London/NY sahaja
+input int    InpSessionStartUTC= 7;      // Sesi mula (jam UTC)
+input int    InpSessionEndUTC  = 17;     // Sesi tamat (jam UTC)
+input int    InpServerGMTOffset= 99;     // Offset jam server dari UTC (99 = auto)
+
 input group "=== Risiko & Sasaran ==="
-input double InpSLATRMult      = 1.5;    // SL = ATR x nilai ini
-input double InpTP1R           = 1.0;    // TP1 (R): alih SL ke breakeven
-input double InpTP2R           = 2.0;    // TP2 (R): ambil untung penuh
+input double InpSLATRMult      = 2.0;    // SL = ATR x nilai ini
+input double InpTP1R           = 1.0;    // 1R: trailing/breakeven mula
+input double InpTP2R           = 3.0;    // TP (R): sasaran akhir
 input double InpRiskPercent    = 1.0;    // Risiko setiap trade (% equity)
-input double InpRSIExitBuy     = 75.0;   // BUY untung: close bila RSI >=
-input double InpRSIExitSell    = 25.0;   // SELL untung: close bila RSI <=
+input double InpMaxCostPct     = 10.0;   // Jangan entry jika spread > N% jarak SL (0 = tiada)
 input int    InpMaxSpreadPoints= 0;      // Spread max untuk entry (points), 0 = tiada
 input double InpMaxChaseATR    = 1.0;    // Jangan kejar jika harga lari > N x ATR dari signal
-input bool   InpUseSession     = false;  // Hadkan entry ikut waktu sesi
-input int    InpSessionStart   = 9;      // Sesi mula (jam server)
-input int    InpSessionEnd     = 22;     // Sesi tamat (jam server)
+
+input group "=== Peraturan keluar ==="
+input double InpTrailATR       = 1.5;    // Trailing SL = N x ATR dari harga terbaik (0 = tiada)
+input double InpBETriggerR     = 0.0;    // Alih SL ke breakeven pada N R (0 = tiada)
+input int    InpBEBufferPoints = 10;     // SL breakeven + N points (tutup kos spread)
+input bool   InpExitOpposite   = true;   // CLOSE bila signal bertentangan
+input bool   InpExitMomentum   = false;  // CLOSE bila momentum patah (ujian: memotong untung)
+input bool   InpExitRSI        = false;  // CLOSE bila RSI melampau semasa untung
+input double InpRSIExitBuy     = 75.0;   // BUY untung: close bila RSI >=
+input double InpRSIExitSell    = 25.0;   // SELL untung: close bila RSI <=
 
 input group "=== Position ==="
 input bool   InpOnlyChartSymbol= false;  // Nilai position simbol chart sahaja
 input long   InpMagicFilter    = -1;     // Tapis magic number (-1 = semua, 0 = manual)
 input ulong  InpMagic          = 20261216; // Magic untuk order dari EA ini
-input int    InpBEBufferPoints = 10;     // SL breakeven + N points (tutup kos spread)
 
 input group "=== Automatik (berhati-hati) ==="
 input bool   InpAutoTrade      = false;  // Buka trade automatik bila signal (untuk backtest/demo)
 input int    InpMaxAutoTrades  = 1;      // Max position automatik serentak
 input bool   InpAutoClose      = false;  // Close automatik bila cadangan CLOSE
-input bool   InpAutoBreakeven  = false;  // Alih SL ke BE automatik
+input bool   InpAutoMoveSL     = false;  // Alih SL (trailing/BE) automatik
 input bool   InpConfirmClicks  = true;   // Minta pengesahan bila tekan butang
 
 input group "=== Alert ==="
@@ -75,6 +87,7 @@ struct PosRow
    double            lots;
    double            profit;
    double            r;
+   double            newSL;
    ENUM_ADVICE       adv;
    string            reason;
    long              magic;
@@ -84,16 +97,18 @@ CTrade          g_trade;
 SignalParams    g_p;
 CSignalEngine  *g_engines[];
 ENUM_TIMEFRAMES g_tf;
+int             g_gmtOffset=0;
 datetime        g_lastBar=0;
 bool            g_firstRun=true;
 ulong           g_advTickets[];
 int             g_advValues[];
 ulong           g_rowTicket[];
+double          g_rowNewSL[];
 int             g_rows=12;
 //--- geometri panel
 int             g_lh=18;
 int             g_col2=360;
-int             g_w=820;
+int             g_w=880;
 int             g_rowsY=0;
 
 //+------------------------------------------------------------------+
@@ -142,14 +157,17 @@ bool Confirm(const string msg)
 
 bool InSession(void)
   {
-   if(!InpUseSession)
-      return true;
-   MqlDateTime dt;
-   TimeToStruct(TimeCurrent(),dt);
-   int h=dt.hour;
-   if(InpSessionStart<=InpSessionEnd)
-      return (h>=InpSessionStart && h<InpSessionEnd);
-   return (h>=InpSessionStart || h<InpSessionEnd);
+   return InSessionUTC(UtcHour(TimeCurrent(),g_gmtOffset),g_p);
+  }
+
+//--- kos spread sebagai % daripada jarak SL (pembunuh utama scalping)
+double CostPct(const MarketState &m)
+  {
+   double risk=m.atr*g_p.slAtrMult;
+   if(risk<=0.0)
+      return 0.0;
+   double spread=SymbolInfoDouble(_Symbol,SYMBOL_ASK)-SymbolInfoDouble(_Symbol,SYMBOL_BID);
+   return 100.0*spread/risk;
   }
 
 //+------------------------------------------------------------------+
@@ -161,7 +179,7 @@ CSignalEngine *GetEngine(const string sym)
       if(g_engines[i].GetSymbol()==sym)
          return g_engines[i];
    CSignalEngine *e=new CSignalEngine();
-   if(!e.Init(sym,g_tf,g_p))
+   if(!e.Init(sym,g_tf,g_p,g_gmtOffset))
      {
       delete e;
       return NULL;
@@ -288,6 +306,12 @@ int EntryState(const MarketState &m,string &why)
       why="Luar waktu sesi - tunggu";
       return SIG_NONE;
      }
+   double cost=CostPct(m);
+   if(InpMaxCostPct>0.0 && cost>InpMaxCostPct)
+     {
+      why=StringFormat("Spread = %.0f%% dari SL - terlalu mahal, guna TF besar",cost);
+      return SIG_NONE;
+     }
    if(m.lastSignalAgo==0)
       why="Signal BARU pada bar yang baru tutup!";
    else
@@ -356,7 +380,7 @@ void CreateDashboard(void)
    double k=InpFontSize/9.0;
    g_lh=(int)MathRound(18*k);
    g_col2=(int)MathRound(360*k);
-   g_w=(int)MathRound(820*k);
+   g_w=(int)MathRound(880*k);
    int x=InpX, y=InpY, pad=8;
 
    string bg=PFX+"BG";
@@ -411,6 +435,8 @@ void CreateDashboard(void)
       MakeLabel("R"+IntegerToString(i)+"A",cx,ry,InpFontSize);
       MakeLabel("R"+IntegerToString(i)+"B",cx+g_col2,ry,InpFontSize);
       MakeButton("RB"+IntegerToString(i),x+g_w-70,ry,60,g_lh-2,"CLOSE",clrMaroon);
+      MakeButton("RS"+IntegerToString(i),x+g_w-130,ry,56,g_lh-2,"ALIH SL",clrDarkGoldenrod);
+      ShowObject("RS"+IntegerToString(i),false);
       ShowObject("RB"+IntegerToString(i),false);
      }
   }
@@ -445,8 +471,10 @@ int CollectRows(PosRow &rows[])
       double sl=PositionGetDouble(POSITION_SL);
       double cur=row.isBuy ? SymbolInfoDouble(sym,SYMBOL_BID) : SymbolInfoDouble(sym,SYMBOL_ASK);
       MarketState m;
+      row.newSL=0.0;
       if(ReadState(sym,m))
-         row.adv=AdvisePosition(row.isBuy,open,cur,sl,m,g_p,row.r,row.reason);
+         row.adv=AdvisePosition(row.isBuy,open,cur,sl,SymbolInfoDouble(sym,SYMBOL_POINT),
+                                (int)SymbolInfoInteger(sym,SYMBOL_DIGITS),m,g_p,row.r,row.newSL,row.reason);
       else
         {
          row.adv=ADVICE_HOLD;
@@ -457,7 +485,7 @@ int CollectRows(PosRow &rows[])
       rows[n]=row;
       n++;
      }
-//--- susun: CLOSE dahulu, kemudian SL->BE, kemudian HOLD; dalam kumpulan, R terendah dahulu
+//--- susun: CLOSE dahulu, kemudian ALIH SL, kemudian HOLD; dalam kumpulan, R terendah dahulu
    for(int a=0; a<n-1; a++)
       for(int b=0; b<n-1-a; b++)
         {
@@ -491,20 +519,18 @@ bool ClosePos(const ulong ticket)
    return true;
   }
 
-bool MoveToBE(const ulong ticket)
+bool MoveSL(const ulong ticket,const double targetSL)
   {
-   if(!PositionSelectByTicket(ticket))
+   if(!PositionSelectByTicket(ticket) || targetSL<=0.0)
       return false;
    string sym=PositionGetString(POSITION_SYMBOL);
    bool isBuy=(PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY);
-   double open=PositionGetDouble(POSITION_PRICE_OPEN);
    double sl=PositionGetDouble(POSITION_SL);
    double tp=PositionGetDouble(POSITION_TP);
    double point=SymbolInfoDouble(sym,SYMBOL_POINT);
    int digits=(int)SymbolInfoInteger(sym,SYMBOL_DIGITS);
    double stops=SymbolInfoInteger(sym,SYMBOL_TRADE_STOPS_LEVEL)*point;
-   double buf=InpBEBufferPoints*point;
-   double newSL=NormalizeDouble(isBuy ? open+buf : open-buf,digits);
+   double newSL=NormalizeDouble(targetSL,digits);
    if(isBuy)
      {
       if(sl>=newSL)
@@ -524,7 +550,7 @@ bool MoveToBE(const ulong ticket)
       PrintFormat("Gagal alih SL #%s: %s",IntegerToString((long)ticket),g_trade.ResultRetcodeDescription());
       return false;
      }
-   PrintFormat("SL #%s dialih ke breakeven %s",IntegerToString((long)ticket),DoubleToString(newSL,digits));
+   PrintFormat("SL #%s dialih ke %s",IntegerToString((long)ticket),DoubleToString(newSL,digits));
    return true;
   }
 
@@ -619,8 +645,12 @@ void UpdateSignalSection(const MarketState &m)
                 (m.close<m.trend && m.fast<m.slow) ? "TURUN" : "BERCAMPUR";
    color tc=(trend=="NAIK") ? clrLime : (trend=="TURUN") ? clrTomato : clrSilver;
    SetText("MKT1",StringFormat("Trend: %s | RSI %.1f | ATR %s",trend,m.rsi,DoubleToString(m.atr,_Digits)),tc);
-   SetText("MKT2",StringFormat("Spread %d pts | Sesi: %s | Risiko %.1f%%",
-                               (int)SymbolInfoInteger(_Symbol,SYMBOL_SPREAD),InSession() ? "OK" : "TUTUP",InpRiskPercent),clrSilver);
+   double cost=CostPct(m);
+   if(InpMaxCostPct>0.0 && cost>InpMaxCostPct)
+      SetText("MKT2",StringFormat("Spread %.0f%% dari SL - MAHAL | Sesi: %s",cost,InSession() ? "OK" : "TUTUP"),clrOrange);
+   else
+      SetText("MKT2",StringFormat("Spread %.0f%% dari SL | Sesi: %s | Risiko %.1f%%",
+                                  cost,InSession() ? "OK" : "TUTUP",InpRiskPercent),clrSilver);
 
    if(st!=SIG_NONE)
      {
@@ -628,7 +658,7 @@ void UpdateSignalSection(const MarketState &m)
       BuildPlan(st==SIG_BUY,m,pl);
       SetText("PLAN1",StringFormat("Cadangan: %s @ %s | Lot %s",SignalText(st),
                                    DoubleToString(pl.price,_Digits),DoubleToString(pl.lots,2)),c);
-      SetText("PLAN2",StringFormat("SL %s | TP1 %s | TP2 %s",DoubleToString(pl.sl,_Digits),
+      SetText("PLAN2",StringFormat("SL %s | 1R %s | TP %s",DoubleToString(pl.sl,_Digits),
                                    DoubleToString(pl.tp1,_Digits),DoubleToString(pl.tp2,_Digits)),c);
      }
    else
@@ -661,7 +691,7 @@ void UpdatePositions(void)
          nClose++;
      }
 
-//--- alert bila position BARU jadi CLOSE / SL->BE
+//--- alert bila position BARU jadi CLOSE / ALIH SL
    ulong newT[];
    int   newV[];
    ArrayResize(newT,n);
@@ -681,14 +711,14 @@ void UpdatePositions(void)
    ArrayResize(g_advValues,n);
 
 //--- tindakan automatik (jika dihidupkan)
-   if(InpAutoClose || InpAutoBreakeven)
+   if(InpAutoClose || InpAutoMoveSL)
       for(int i=0; i<n; i++)
         {
          if(InpAutoClose && rows[i].adv==ADVICE_CLOSE)
             ClosePos(rows[i].ticket);
          else
-            if(InpAutoBreakeven && rows[i].adv==ADVICE_MOVE_BE)
-               MoveToBE(rows[i].ticket);
+            if(InpAutoMoveSL && rows[i].adv==ADVICE_MOVE_SL)
+               MoveSL(rows[i].ticket,rows[i].newSL);
         }
 
 //--- paparan
@@ -707,20 +737,24 @@ void UpdatePositions(void)
       if(k<n)
         {
          PosRow r=rows[k];
-         color c=(r.adv==ADVICE_CLOSE) ? clrTomato : (r.adv==ADVICE_MOVE_BE) ? clrGold : clrLimeGreen;
+         color c=(r.adv==ADVICE_CLOSE) ? clrTomato : (r.adv==ADVICE_MOVE_SL) ? clrGold : clrLimeGreen;
          SetText(a,StringFormat("%-10s %-9s %-5s %5.2f %9.2f %+5.1f",
                                 IntegerToString((long)r.ticket),r.sym,r.isBuy ? "BUY" : "SELL",
                                 r.lots,r.profit,r.r),r.profit>=0 ? clrWhite : clrLightCoral);
          SetText(b,AdviceText(r.adv)+" - "+r.reason,c);
          ShowObject(btn,true);
+         ShowObject("RS"+IntegerToString(k),r.adv==ADVICE_MOVE_SL);
          g_rowTicket[k]=r.ticket;
+         g_rowNewSL[k]=(r.adv==ADVICE_MOVE_SL) ? r.newSL : 0.0;
         }
       else
         {
          SetText(a,"",clrWhite);
          SetText(b,"",clrWhite);
          ShowObject(btn,false);
+         ShowObject("RS"+IntegerToString(k),false);
          g_rowTicket[k]=0;
+         g_rowNewSL[k]=0.0;
         }
      }
 
@@ -754,7 +788,7 @@ void Refresh(void)
                int st=EntryState(m,why);
                EntryPlan pl;
                BuildPlan(m.signal==SIG_BUY,m,pl);
-               Notify(StringFormat("%s %s: signal %s @ %s | SL %s | TP1 %s | TP2 %s | Lot %s%s",
+               Notify(StringFormat("%s %s: signal %s @ %s | SL %s | 1R %s | TP %s | Lot %s%s",
                                    _Symbol,TfName(g_tf),SignalText(m.signal),
                                    DoubleToString(pl.price,_Digits),DoubleToString(pl.sl,_Digits),
                                    DoubleToString(pl.tp1,_Digits),DoubleToString(pl.tp2,_Digits),
@@ -779,6 +813,7 @@ int OnInit()
       return INIT_PARAMETERS_INCORRECT;
      }
    g_tf=(InpTimeframe==PERIOD_CURRENT) ? (ENUM_TIMEFRAMES)Period() : InpTimeframe;
+   g_p.entryMode=InpEntryMode;
    g_p.fastPeriod=InpFastEMA;
    g_p.slowPeriod=InpSlowEMA;
    g_p.trendPeriod=InpTrendEMA;
@@ -789,11 +824,22 @@ int OnInit()
    g_p.rsiSellMax=InpRSISellMax;
    g_p.atrPeriod=InpATRPeriod;
    g_p.minAtrPoints=InpMinATRPoints;
+   g_p.useSession=InpUseSession;
+   g_p.sessionStartUTC=InpSessionStartUTC;
+   g_p.sessionEndUTC=InpSessionEndUTC;
    g_p.slAtrMult=InpSLATRMult;
    g_p.tp1R=InpTP1R;
    g_p.tp2R=InpTP2R;
    g_p.rsiExitBuy=InpRSIExitBuy;
    g_p.rsiExitSell=InpRSIExitSell;
+   g_p.useOppositeExit=InpExitOpposite;
+   g_p.useMomentumExit=InpExitMomentum;
+   g_p.useRsiExit=InpExitRSI;
+   g_p.beTriggerR=InpBETriggerR;
+   g_p.beBufferPoints=InpBEBufferPoints;
+   g_p.trailAtr=InpTrailATR;
+   g_p.trailStartR=InpTP1R;
+   g_gmtOffset=ResolveGmtOffset(InpServerGMTOffset);
 
    g_trade.SetExpertMagicNumber(InpMagic);
    g_trade.SetDeviationInPoints(30);
@@ -801,6 +847,8 @@ int OnInit()
    g_rows=MathMax(1,MathMin(InpMaxRows,30));
    ArrayResize(g_rowTicket,g_rows);
    ArrayInitialize(g_rowTicket,0);
+   ArrayResize(g_rowNewSL,g_rows);
+   ArrayInitialize(g_rowNewSL,0.0);
 
    if(GetEngine(_Symbol)==NULL)
      {
@@ -888,6 +936,21 @@ void OnChartEvent(const int id,const long &lparam,const double &dparam,const str
                      ClosePos(t);
                  }
               }
+            else
+               if(StringFind(name,"RS")==0)
+                 {
+                  int k=(int)StringToInteger(StringSubstr(name,2));
+                  if(k>=0 && k<g_rows && g_rowTicket[k]>0 && g_rowNewSL[k]>0.0)
+                    {
+                     ulong t=g_rowTicket[k];
+                     double nsl=g_rowNewSL[k];
+                     int dg=_Digits;
+                     if(PositionSelectByTicket(t))
+                        dg=(int)SymbolInfoInteger(PositionGetString(POSITION_SYMBOL),SYMBOL_DIGITS);
+                     if(Confirm("Alih SL position #"+IntegerToString((long)t)+" ke "+DoubleToString(nsl,dg)+"?"))
+                        MoveSL(t,nsl);
+                    }
+                 }
    Refresh();
   }
 //+------------------------------------------------------------------+

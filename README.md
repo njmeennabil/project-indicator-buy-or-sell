@@ -4,16 +4,16 @@ Alat MetaTrader 5 untuk scalper Forex / Gold (XAUUSD) yang menjawab dua soalan:
 
 1. **Bila nak BUY atau SELL?** Ia beri signal, harga entry, SL, TP1, TP2 dan saiz lot ikut % risiko.
 2. **Position mana patut di-close?** Setiap position terbuka dinilai dan diberi cadangan
-   **CLOSE**, **SL→BE** (alih SL ke breakeven) atau **HOLD**, berserta sebabnya.
+   **CLOSE**, **ALIH SL** (trailing, dengan harga SL baru) atau **HOLD**, berserta sebabnya.
 
 > ⚠️ **Bukan nasihat kewangan.** Kebanyakan scalper rugi. Uji di akaun **DEMO** dulu.
-> Lihat bahagian [Keputusan ujian](#keputusan-ujian-awal) di bawah sebelum guna duit sebenar.
+> Lihat bahagian [Keputusan ujian](#keputusan-ujian) di bawah sebelum guna duit sebenar.
 
 ## Kandungan
 
 | Fail | Fungsi |
 | --- | --- |
-| `MQL5/Indicators/ScalpSignal.mq5` | Indicator chart: anak panah BUY/SELL, 3 garisan EMA, garisan Entry/SL/TP untuk signal terakhir, dan alert |
+| `MQL5/Indicators/ScalpSignal.mq5` | Indicator chart: anak panah BUY/SELL, 3 garisan EMA, garisan Entry/SL/1R/TP untuk signal terakhir, dan alert |
 | `MQL5/Experts/PositionAdvisor.mq5` | EA dashboard: signal semasa, cadangan entry dan lot, senarai position dengan cadangan close, serta butang 1-klik |
 | `MQL5/Include/ScalpSignal/SignalCore.mqh` | Logik dikongsi oleh indicator dan EA, jadi kedua-duanya sentiasa beri jawapan yang sama |
 | `tools/backtest_logic.py` | Salinan logik dalam Python untuk uji peraturan pada data sejarah tanpa MT5 |
@@ -33,19 +33,25 @@ Di PC, buka **Tools → Options → Notifications**, masukkan ID itu, kemudian s
 ## Bila BUY / SELL
 
 Signal dikira pada **bar yang sudah tutup** sahaja, jadi anak panah tidak repaint.
+Default v1.1 menggunakan **pullback dalam trend**. Mod lama (EMA cross) masih ada di `InpEntryMode`.
 
 | | BUY | SELL |
 | --- | --- | --- |
-| Pencetus | EMA 9 potong **ke atas** EMA 21 | EMA 9 potong **ke bawah** EMA 21 |
-| Arah trend | Harga tutup **atas** EMA 200 | Harga tutup **bawah** EMA 200 |
-| Momentum | RSI(14) antara 50 dan 70 | RSI(14) antara 30 dan 50 |
-| SL | Entry − 1.5 × ATR(14) | Entry + 1.5 × ATR(14) |
-| TP1 / TP2 | 1R / 2R | 1R / 2R |
+| Trend | EMA 9 > EMA 21 > EMA 200 | EMA 9 < EMA 21 < EMA 200 |
+| Pullback | Bar turun menyentuh EMA 21 (low ≤ EMA 21) | Bar naik menyentuh EMA 21 (high ≥ EMA 21) |
+| Pengesahan | Tutup di atas EMA 9, candle naik, RSI > 50 | Tutup di bawah EMA 9, candle turun, RSI < 50 |
+| Waktu | Sesi London/NY, 07:00–17:00 UTC | Sama |
+| SL | Entry − 2 × ATR(14) | Entry + 2 × ATR(14) |
+| TP | 3R, dengan trailing SL 1.5 × ATR selepas untung 1R | Sama |
 
 Dashboard akan kata **TUNGGU** (jangan masuk) jika:
-- signal sudah lebih 3 bar (`InpSignalValidBars`), atau momentum dah hilang;
+- **spread lebih 10% daripada jarak SL** (`InpMaxCostPct`). Ini sebab utama scalping rugi, lihat ujian di bawah;
+- signal sudah lebih 3 bar (`InpSignalValidBars`), atau trend dah tidak selari;
 - harga dah lari lebih 1 × ATR dari harga signal (*jangan kejar*);
-- spread melebihi `InpMaxSpreadPoints`, atau di luar waktu sesi (jika dihidupkan).
+- di luar sesi, atau spread melebihi `InpMaxSpreadPoints`.
+
+Masa sesi dalam **UTC**. EA dan indicator mengesan sendiri beza masa server broker (`InpServerGMTOffset = 99`).
+Dalam Strategy Tester ia tak boleh dikesan, jadi +2 digunakan. Tukar nilai itu jika broker anda lain (kebanyakan broker GMT+2, atau GMT+3 masa musim panas).
 
 **Lot** dikira supaya rugi pada SL = `InpRiskPercent` % daripada equity (default 1%).
 Jika lot yang dikira lebih kecil daripada lot minimum broker, lot minimum digunakan dan risiko sebenar jadi lebih besar.
@@ -54,25 +60,28 @@ Jika lot yang dikira lebih kecil daripada lot minimum broker, lot minimum diguna
 
 Setiap position dinilai mengikut urutan ini. Peraturan pertama yang kena akan menentukan cadangan:
 
-| # | Keadaan | Cadangan |
-| --- | --- | --- |
-| 1 | Rugi sudah capai 1R | **CLOSE**: cut loss |
-| 2 | Signal bertentangan muncul (ada BUY terbuka, keluar signal SELL) | **CLOSE** |
-| 3 | Momentum patah: EMA 9 dan harga dah lintas EMA 21 melawan arah position | **CLOSE** |
-| 4 | Untung capai 2R (TP2) | **CLOSE**: ambil untung |
-| 5 | Sedang untung dan RSI ≥ 75 (BUY) atau ≤ 25 (SELL) | **CLOSE**: ambil untung |
-| 6 | Untung ≥ 1R tetapi SL belum di breakeven | **SL→BE** |
-| 7 | Selain itu | **HOLD** |
+| # | Keadaan | Cadangan | Default |
+| --- | --- | --- | --- |
+| 1 | Rugi sudah capai 1R | **CLOSE**: cut loss | ON |
+| 2 | Signal bertentangan muncul | **CLOSE** | ON (`InpExitOpposite`) |
+| 3 | Momentum patah: EMA 9 dan harga lintas EMA 21 melawan position | **CLOSE** | **OFF** (`InpExitMomentum`) |
+| 4 | Untung capai TP (3R) | **CLOSE**: ambil untung | ON |
+| 5 | Sedang untung dan RSI ≥ 75 (BUY) atau ≤ 25 (SELL) | **CLOSE** | **OFF** (`InpExitRSI`) |
+| 6 | Untung ≥ 1R: SL boleh dialih ke 1.5 × ATR dari harga terbaik | **ALIH SL** (harga SL baru ditunjuk) | ON (`InpTrailATR`) |
+| 7 | Selain itu | **HOLD** | |
 
-**R** = untung/rugi dibahagi risiko. Jika position ada SL di sebelah rugi, 1R = jarak SL itu. Jika tiada SL, 1R = 1.5 × ATR.
+Peraturan 3 dan 5 dimatikan dalam v1.1 kerana ujian menunjukkan ia memotong trade yang sepatutnya untung.
+Breakeven pada 1R juga dimatikan (`InpBETriggerR = 0`) kerana kesannya hampir sifar. Trailing lebih baik.
+
+**R** = untung/rugi dibahagi risiko. Jika position ada SL di sebelah rugi, 1R = jarak SL itu. Jika tiada SL, 1R = 2 × ATR.
 Senarai disusun dengan **CLOSE di atas**, jadi baris paling atas ialah position yang paling patut di-close.
-Ia berfungsi untuk **semua** position, termasuk trade manual dan simbol lain (contohnya ada XAUUSD dan EURUSD serentak).
+Ia berfungsi untuk **semua** position, termasuk trade manual dan simbol lain.
 
 ### Butang dashboard
-- **BUY / SELL**: buka trade dengan SL (1.5 × ATR), TP (2R) dan lot ikut risiko. Ada amaran jika anda melawan signal.
+- **BUY / SELL**: buka trade dengan SL (2 × ATR), TP (3R) dan lot ikut risiko. Ada amaran jika anda melawan signal.
 - **CLOSE yg dicadang**: close semua position yang bertanda CLOSE.
 - **Close semua untung / rugi**: close position mengikut keadaan untung atau rugi.
-- **CLOSE** pada setiap baris: close position itu sahaja.
+- Setiap baris ada butang **CLOSE**. Baris yang bertanda ALIH SL juga ada butang **ALIH SL**.
 
 Semua butang minta pengesahan dahulu (`InpConfirmClicks`).
 
@@ -80,40 +89,54 @@ Semua butang minta pengesahan dahulu (`InpConfirmClicks`).
 | Input | Fungsi |
 | --- | --- |
 | `InpAutoClose` | Close sendiri bila cadangan jadi CLOSE |
-| `InpAutoBreakeven` | Alih SL ke breakeven sendiri bila untung ≥ 1R |
+| `InpAutoMoveSL` | Alih SL sendiri (trailing / breakeven). **Disyorkan ON** kerana trailing adalah sebahagian daripada strategi |
 | `InpAutoTrade` | Buka trade sendiri bila signal muncul. Paling sesuai untuk **Strategy Tester** atau akaun demo |
 
 Jika `InpAutoClose` dihidupkan dengan `InpMagicFilter = -1`, EA akan close trade manual anda juga.
 Set `InpMagicFilter = 0` untuk urus trade manual sahaja, atau set kepada `InpMagic` untuk urus trade EA sahaja.
 
-## Keputusan ujian awal
+## Keputusan ujian
 
-`tools/backtest_logic.py` dijalankan pada data emas (GC=F, futures) 5 minit dari Yahoo Finance: 60 hari, 13,580 bar, sehingga 16 Dis 2026.
-Kos yang diandaikan ialah 0.30 setiap trade (lebih kurang spread 30 points).
+Data: Yahoo Finance, 60 hari sehingga 16 Dis 2026, dengan kos spread setiap trade
+(emas 0.30, perak 0.03, EURUSD 1 pip, pair lain 1.2–2 pip).
 
-| Cara keluar | Trade | Menang | Purata | Profit factor |
-| --- | --- | --- | --- | --- |
-| SL/TP sahaja, tanpa kos | 269 | 36% | +0.09R | 1.15 |
-| SL/TP sahaja, dengan kos | 269 | 36% | +0.04R | 1.06 |
-| Dengan semua cadangan EA, dengan kos | 318 | 29% | +0.00R | 1.00 |
+**Cara ujian:** 1,536 gabungan peraturan diuji pada emas, EURUSD, GBPUSD, USDJPY dan AUDUSD.
+2/3 data awal digunakan untuk memilih, dan 1/3 akhir untuk menguji. Hanya perubahan yang membantu **secara konsisten** dalam kedua-dua tempoh dan kedua-dua timeframe yang diambil.
+Kemudian v1.1 diuji pada **instrumen yang langsung tak digunakan semasa kajian**: USDCAD, NZDUSD, EURJPY, EURGBP dan perak.
 
-**Maksudnya:** pada sampel ini, strategi hampir pulang modal sahaja selepas kos. Cadangan close yang awal,
-terutamanya *momentum patah* dan *SL→BE*, memotong sebahagian trade yang sepatutnya sampai TP.
-60 hari pada satu instrumen terlalu sedikit untuk membuat kesimpulan. Jangan anggap ini strategi yang untung.
+| Data | TF | v1.0 (lama) | v1.1 (sekarang) |
+| --- | --- | --- | --- |
+| Kajian (5 instrumen) | M5 | 2004 trade, −0.33R/trade, PF 0.54 | 203 trade, −0.01R/trade, PF 0.98 |
+| Kajian (5 instrumen) | M15 | 618 trade, −0.19R/trade, PF 0.68 | 178 trade, −0.02R/trade, PF 0.97 |
+| **Baru, tak pernah dilihat** | M5 | 2097 trade, −0.43R/trade, PF 0.41 | 193 trade, −0.04R/trade, PF 0.92 |
+| **Baru, tak pernah dilihat** | M15 | 611 trade, −0.21R/trade, PF 0.64 | 165 trade, −0.06R/trade, PF 0.88 |
+
+**Apa yang dibetulkan:** kerugian berkurang lebih 90%. Pada data baru M5, jumlahnya turun dari −900R kepada −8R.
+Kebanyakan penambahbaikan datang daripada **tidak masuk** trade yang kosnya terlalu tinggi, iaitu spread besar berbanding SL. Penapis ini menyekat kebanyakan pair forex pada M5.
+
+**Apa yang belum selesai:** keseluruhannya masih **sedikit negatif**. Tiada satu pun daripada 1,536 gabungan yang untung secara konsisten pada M5.
+Emas dan perak lebih baik daripada forex (emas M15 +0.14R/trade, perak +0.2 hingga +0.3R/trade), tetapi sampelnya kecil (50–150 trade).
+
+**Kesimpulan jujur:** dengan spread retail, scalping M5 menggunakan indicator seperti ini sukar untung.
+Gunakan alat ini untuk **disiplin**: SL setiap trade, saiz lot ikut risiko, jangan masuk bila spread mahal, dan trailing untuk biarkan untung berjalan. Jangan anggap ia mesin duit.
 
 Langkah seterusnya yang disyorkan:
-1. Uji dalam **MT5 Strategy Tester** (Every tick based on real ticks) dengan data broker anda, menggunakan `InpAutoTrade = true` dan `InpAutoClose = true`.
-2. Cuba timeframe M5 dan M15, dan sesi London/NY sahaja (`InpUseSession`).
-3. Ubah satu input pada satu masa, dan sahkan pada tempoh data yang **berbeza** supaya tidak overfit.
+1. Uji dalam **MT5 Strategy Tester** (*Every tick based on real ticks*) dengan data dan spread broker anda. Set `InpAutoTrade`, `InpAutoClose` dan `InpAutoMoveSL` kepada `true`.
+2. Fokus pada **XAUUSD M15**. Jika broker anda ECN dengan spread rendah, cuba juga M5.
+3. Demo sekurang-kurangnya 1–2 bulan sebelum guna duit sebenar.
 
-Untuk uji logik dengan data sendiri:
+Untuk uji logik sendiri (tanpa MT5):
 
 ```bash
-curl -A "Mozilla/5.0" "https://query2.finance.yahoo.com/v8/finance/chart/GC=F?range=60d&interval=5m" -o gc5m.json
+curl -A "Mozilla/5.0" "https://query2.finance.yahoo.com/v8/finance/chart/GC=F?range=60d&interval=15m" -o gc15m.json
 ```
 
 ```bash
-python3 tools/backtest_logic.py gc5m.json --cost 0.30
+python3 tools/backtest_logic.py gc15m.json --cost 0.30
+```
+
+```bash
+python3 tools/backtest_logic.py gc15m.json --cost 0.30 --legacy
 ```
 
 ## Status
